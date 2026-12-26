@@ -257,12 +257,12 @@ func (c *Cache) cleanPieces() {
 	defer func() { c.isRemove.Store(false) }()
 
 	remPieces := c.getRemPieces()
-	if c.filled > c.capacity {
-		rems := (c.filled-c.capacity)/c.pieceLength + 1
+	if excess := c.filled - c.capacity; excess > 0 {
 		for _, p := range remPieces {
+			// Release resets the size and frees any RAM buffer.
+			excess -= p.memCost()
 			c.removePiece(p)
-			rems--
-			if rems <= 0 {
+			if excess <= 0 {
 				// Only the RAM cache releases piece buffers on eviction.
 				if c.diskDir == "" {
 					utils.FreeOSMemGC()
