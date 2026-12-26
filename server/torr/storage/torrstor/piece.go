@@ -1,6 +1,8 @@
 package torrstor
 
 import (
+	"sync"
+
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/storage"
 )
@@ -12,7 +14,10 @@ type Piece struct {
 	Complete bool  `json:"complete"`
 	Accessed int64 `json:"accessed"`
 
-	mPiece *MemPiece  `json:"-"`
+	mPiece *MemPiece `json:"-"`
+
+	// The lock outlives disk state so first access and eviction serialize with I/O.
+	diskMu sync.Mutex
 	dPiece *DiskPiece `json:"-"`
 
 	cache *Cache `json:"-"`
@@ -26,8 +31,6 @@ func NewPiece(id int, cache *Cache) *Piece {
 
 	if cache.diskDir == "" {
 		p.mPiece = NewMemPiece(p)
-	} else {
-		p.dPiece = NewDiskPiece(p)
 	}
 	return p
 }
@@ -40,14 +43,14 @@ func (p *Piece) WriteAt(b []byte, off int64) (n int, err error) {
 	if p.mPiece != nil {
 		return p.mPiece.WriteAt(b, off)
 	}
-	return p.dPiece.WriteAt(b, off)
+	return p.writeDiskAt(b, off)
 }
 
 func (p *Piece) ReadAt(b []byte, off int64) (n int, err error) {
 	if p.mPiece != nil {
 		return p.mPiece.ReadAt(b, off)
 	}
-	return p.dPiece.ReadAt(b, off)
+	return p.readDiskAt(b, off)
 }
 
 // memCost is what this piece costs the cache budget. In RAM mode that is the allocated buffer
@@ -60,20 +63,22 @@ func (p *Piece) memCost() int64 {
 	return p.Size
 }
 
-func (p *Piece) MarkComplete() error {
-	if p.dPiece != nil {
-		p.dPiece.closeFile()
+func (p *Piece) setComplete(complete bool) error {
+	if p.mPiece == nil {
+		p.diskMu.Lock()
+		defer p.diskMu.Unlock()
+		p.dPiece.closeLocked()
 	}
-	p.Complete = true
+	p.Complete = complete
 	return nil
 }
 
+func (p *Piece) MarkComplete() error {
+	return p.setComplete(true)
+}
+
 func (p *Piece) MarkNotComplete() error {
-	if p.dPiece != nil {
-		p.dPiece.closeFile()
-	}
-	p.Complete = false
-	return nil
+	return p.setComplete(false)
 }
 
 func (p *Piece) Completion() storage.Completion {
@@ -87,7 +92,7 @@ func (p *Piece) Release() {
 	if p.mPiece != nil {
 		p.mPiece.Release()
 	} else {
-		p.dPiece.Release()
+		p.releaseDisk()
 	}
 	// if !p.cache.isClosed {
 	p.cache.torrent.Piece(p.Id).SetPriority(torrent.PiecePriorityNone)

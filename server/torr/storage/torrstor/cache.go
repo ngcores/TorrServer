@@ -158,9 +158,9 @@ func (c *Cache) Close() error {
 	}
 	c.isClosed.Store(true)
 
-	for _, p := range c.getPieces() {
-		if p.dPiece != nil {
-			p.dPiece.closeFile()
+	if c.diskDir != "" {
+		for _, p := range c.getPieces() {
+			p.closeDisk()
 		}
 	}
 	if c.diskDir != "" && settings.BTsets.RemoveCacheOnDrop {

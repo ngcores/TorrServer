@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"sync"
 	"time"
 
 	"server/log"
@@ -17,11 +16,10 @@ const pieceFileIdleTimeout = 15 * time.Second
 // behind after a seek. When full, fall back to one open per operation.
 var retainedPieceFiles = make(chan struct{}, 64)
 
+// DiskPiece exists from the first successful open until eviction or cache close.
 type DiskPiece struct {
-	piece *Piece
-	name  string
-	mu    sync.Mutex
-	file  *retainedPieceFile
+	name string
+	file *retainedPieceFile
 }
 
 type retainedPieceFile struct {
@@ -31,16 +29,12 @@ type retainedPieceFile struct {
 	writable bool
 }
 
-func NewDiskPiece(p *Piece) *DiskPiece {
-	return &DiskPiece{piece: p}
-}
-
-// Called with mu held. A restored piece can be evicted before its first open.
-func (p *DiskPiece) pathLocked() string {
-	if p.name != "" {
-		return p.name
+// A restored piece can be evicted before its first open.
+func (p *Piece) diskPathLocked() string {
+	if p.dPiece != nil {
+		return p.dPiece.name
 	}
-	return filepath.Join(p.piece.cache.diskDir, strconv.Itoa(p.piece.Id))
+	return filepath.Join(p.cache.diskDir, strconv.Itoa(p.Id))
 }
 
 // Only visit existing files with canonical decimal piece names.
@@ -68,107 +62,110 @@ func (c *Cache) forEachDiskPiece(visit func(*Piece, os.DirEntry)) {
 	}
 }
 
-// Called with mu held. Reads during download and hash verification can
+// Called with diskMu held. Reads during download and hash verification can
 // use the writer. Reading a missing piece must never create a file.
-func (p *DiskPiece) open(write bool) (*os.File, error) {
-	if p.piece.cache.isClosed.Load() {
+func (p *Piece) openDiskLocked(write bool) (*os.File, error) {
+	if p.cache.isClosed.Load() {
 		return nil, os.ErrClosed
 	}
-	if p.file != nil {
-		if !write || p.file.writable {
-			return p.file.File, nil
+	if d := p.dPiece; d != nil && d.file != nil {
+		if !write || d.file.writable {
+			return d.file.File, nil
 		}
-		p.closeLocked()
+		d.closeLocked()
 	}
 	flags := os.O_RDONLY
 	if write {
 		flags = os.O_RDWR | os.O_CREATE
 	}
-	name := p.pathLocked()
+	name := p.diskPathLocked()
 	f, err := os.OpenFile(name, flags, 0o666)
 	if err != nil {
 		return nil, err
 	}
-	p.name = name
+	if p.dPiece == nil {
+		p.dPiece = &DiskPiece{name: name}
+	}
 	select {
 	case retainedPieceFiles <- struct{}{}:
 		held := &retainedPieceFile{File: f, writable: write}
-		p.file = held
+		p.dPiece.file = held
 		held.timer = time.AfterFunc(pieceFileIdleTimeout, func() { p.closeIfIdle(held) })
 	default:
 	}
 	return f, nil
 }
 
-func (p *DiskPiece) touchLocked() {
+func (p *Piece) touchDiskLocked() {
 	now := time.Now()
-	p.piece.Accessed = now.Unix()
-	if p.file != nil {
-		p.file.nsec = int32(now.Nanosecond())
+	p.Accessed = now.Unix()
+	if f := p.dPiece.file; f != nil {
+		f.nsec = int32(now.Nanosecond())
 	}
 }
 
-func (p *DiskPiece) closeIfIdle(held *retainedPieceFile) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	// Stop cannot cancel a callback already waiting for mu.
-	if p.file != held {
+func (p *Piece) closeIfIdle(held *retainedPieceFile) {
+	p.diskMu.Lock()
+	defer p.diskMu.Unlock()
+	// Stop cannot cancel a callback already waiting for diskMu.
+	if p.dPiece == nil || p.dPiece.file != held {
 		return
 	}
-	last := time.Unix(p.piece.Accessed, int64(held.nsec))
+	last := time.Unix(p.Accessed, int64(held.nsec))
 	if idle := time.Since(last); idle < pieceFileIdleTimeout {
 		held.timer.Reset(pieceFileIdleTimeout - max(idle, 0))
 		return
 	}
-	p.closeLocked()
+	p.dPiece.closeLocked()
 }
 
-func (p *DiskPiece) closeLocked() {
-	if p.file != nil {
-		p.file.timer.Stop()
-		if err := p.file.Close(); err != nil {
+func (d *DiskPiece) closeLocked() {
+	if d != nil && d.file != nil {
+		d.file.timer.Stop()
+		if err := d.file.Close(); err != nil {
 			log.TLogln("Error closing piece:", err)
 		}
-		p.file = nil
+		d.file = nil
 		<-retainedPieceFiles
 	}
 }
 
-func (p *DiskPiece) closeFile() {
-	p.mu.Lock()
-	p.closeLocked()
-	p.mu.Unlock()
+func (p *Piece) closeDisk() {
+	p.diskMu.Lock()
+	defer p.diskMu.Unlock()
+	p.dPiece.closeLocked()
+	p.dPiece = nil
 }
 
-func (p *DiskPiece) WriteAt(b []byte, off int64) (n int, err error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+func (p *Piece) writeDiskAt(b []byte, off int64) (n int, err error) {
+	p.diskMu.Lock()
+	defer p.diskMu.Unlock()
 
-	ff, err := p.open(true)
+	ff, err := p.openDiskLocked(true)
 	if err != nil {
 		log.TLogln("Error open file:", err)
 		return 0, err
 	}
 	n, err = ff.WriteAt(b, off)
-	if p.file == nil {
+	if p.dPiece.file == nil {
 		ff.Close()
 	} else if err != nil {
-		p.closeLocked()
+		p.dPiece.closeLocked()
 	}
 
-	p.piece.Size += int64(n)
-	if p.piece.Size > p.piece.cache.pieceLength {
-		p.piece.Size = p.piece.cache.pieceLength
+	p.Size += int64(n)
+	if p.Size > p.cache.pieceLength {
+		p.Size = p.cache.pieceLength
 	}
-	p.touchLocked()
+	p.touchDiskLocked()
 	return
 }
 
-func (p *DiskPiece) ReadAt(b []byte, off int64) (n int, err error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+func (p *Piece) readDiskAt(b []byte, off int64) (n int, err error) {
+	p.diskMu.Lock()
+	defer p.diskMu.Unlock()
 
-	ff, err := p.open(false)
+	ff, err := p.openDiskLocked(false)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return 0, io.EOF
@@ -178,28 +175,27 @@ func (p *DiskPiece) ReadAt(b []byte, off int64) (n int, err error) {
 	}
 
 	n, err = ff.ReadAt(b, off)
-	end := int64(len(b))+off >= p.piece.Size
-	if p.file == nil {
+	end := int64(len(b))+off >= p.Size
+	if p.dPiece.file == nil {
 		ff.Close()
-	} else if err != nil || (end && !p.file.writable) {
-		p.closeLocked()
+	} else if err != nil || (end && !p.dPiece.file.writable) {
+		p.dPiece.closeLocked()
 	}
 
-	p.touchLocked()
+	p.touchDiskLocked()
 	if end {
-		go p.piece.cache.cleanPieces()
+		go p.cache.cleanPieces()
 	}
 	return n, err
 }
 
-func (p *DiskPiece) Release() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+func (p *Piece) releaseDisk() {
+	p.diskMu.Lock()
+	defer p.diskMu.Unlock()
 
-	p.closeLocked()
-	p.piece.Size = 0
-	p.piece.Complete = false
-
-	os.Remove(p.pathLocked())
-	p.name = ""
+	p.dPiece.closeLocked()
+	os.Remove(p.diskPathLocked())
+	p.dPiece = nil
+	p.Size = 0
+	p.Complete = false
 }
