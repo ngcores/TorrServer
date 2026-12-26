@@ -150,19 +150,19 @@ func (c *Cache) Close() error {
 	}
 	c.isClosed.Store(true)
 
-	c.storage.removeCache(c.hash)
-
-	if settings.BTsets.RemoveCacheOnDrop {
-		name := filepath.Join(settings.BTsets.TorrentsSavePath, c.hash.HexString())
-		if name != "" && name != "/" {
-			for _, v := range c.getPieces() {
-				if v.dPiece != nil {
-					os.Remove(v.dPiece.name)
-				}
+	remove := settings.BTsets.RemoveCacheOnDrop
+	for _, p := range c.getPieces() {
+		if p.dPiece != nil {
+			p.dPiece.closeFile()
+			if remove {
+				os.Remove(p.dPiece.name)
 			}
-			os.Remove(name)
 		}
 	}
+	if remove {
+		os.Remove(filepath.Join(settings.BTsets.TorrentsSavePath, c.hash.HexString()))
+	}
+	c.storage.removeCache(c.hash)
 
 	c.muReaders.Lock()
 	c.readers = nil

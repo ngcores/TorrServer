@@ -64,11 +64,17 @@ func (p *Piece) memCost() int64 {
 }
 
 func (p *Piece) MarkComplete() error {
+	if p.dPiece != nil {
+		p.dPiece.closeFile()
+	}
 	p.Complete = true
 	return nil
 }
 
 func (p *Piece) MarkNotComplete() error {
+	if p.dPiece != nil {
+		p.dPiece.closeFile()
+	}
 	p.Complete = false
 	return nil
 }
