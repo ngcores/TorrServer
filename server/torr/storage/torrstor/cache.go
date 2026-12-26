@@ -164,8 +164,8 @@ func (c *Cache) Close() error {
 		}
 	}
 	if c.diskDir != "" && settings.BTsets.RemoveCacheOnDrop {
-		c.forEachDiskPiece(func(p *Piece, _ os.DirEntry) {
-			os.Remove(p.dPiece.name)
+		c.forEachDiskPiece(func(_ *Piece, entry os.DirEntry) {
+			os.Remove(filepath.Join(c.diskDir, entry.Name()))
 		})
 		os.Remove(c.diskDir)
 	}

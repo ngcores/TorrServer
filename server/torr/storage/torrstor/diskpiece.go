@@ -32,11 +32,18 @@ type retainedPieceFile struct {
 }
 
 func NewDiskPiece(p *Piece) *DiskPiece {
-	name := filepath.Join(p.cache.diskDir, strconv.Itoa(p.Id))
-	return &DiskPiece{piece: p, name: name}
+	return &DiskPiece{piece: p}
 }
 
-// Only visit existing files with the exact decimal names used by NewDiskPiece.
+// Called with mu held. A restored piece can be evicted before its first open.
+func (p *DiskPiece) pathLocked() string {
+	if p.name != "" {
+		return p.name
+	}
+	return filepath.Join(p.piece.cache.diskDir, strconv.Itoa(p.piece.Id))
+}
+
+// Only visit existing files with canonical decimal piece names.
 func (c *Cache) forEachDiskPiece(visit func(*Piece, os.DirEntry)) {
 	if c.diskDir == "" {
 		return
@@ -77,10 +84,12 @@ func (p *DiskPiece) open(write bool) (*os.File, error) {
 	if write {
 		flags = os.O_RDWR | os.O_CREATE
 	}
-	f, err := os.OpenFile(p.name, flags, 0o666)
+	name := p.pathLocked()
+	f, err := os.OpenFile(name, flags, 0o666)
 	if err != nil {
 		return nil, err
 	}
+	p.name = name
 	select {
 	case retainedPieceFiles <- struct{}{}:
 		held := &retainedPieceFile{File: f, writable: write}
@@ -191,5 +200,6 @@ func (p *DiskPiece) Release() {
 	p.piece.Size = 0
 	p.piece.Complete = false
 
-	os.Remove(p.name)
+	os.Remove(p.pathLocked())
+	p.name = ""
 }
