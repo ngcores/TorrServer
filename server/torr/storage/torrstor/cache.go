@@ -263,7 +263,10 @@ func (c *Cache) cleanPieces() {
 			c.removePiece(p)
 			rems--
 			if rems <= 0 {
-				utils.FreeOSMemGC()
+				// Only the RAM cache releases piece buffers on eviction.
+				if c.diskDir == "" {
+					utils.FreeOSMemGC()
+				}
 				return
 			}
 		}
