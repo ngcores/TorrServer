@@ -11,15 +11,23 @@ import (
 	"server/log"
 )
 
+const pieceFileIdleTimeout = 10 * time.Second
+
 // Bound the handles kept between calls, including unfinished pieces left
 // behind after a seek. When full, fall back to one open per operation.
 var retainedPieceFiles = make(chan struct{}, 64)
 
 type DiskPiece struct {
-	piece    *Piece
-	name     string
-	mu       sync.Mutex
-	file     *os.File
+	piece *Piece
+	name  string
+	mu    sync.Mutex
+	file  *retainedPieceFile
+}
+
+type retainedPieceFile struct {
+	*os.File
+	timer    *time.Timer
+	nsec     int32 // Fraction of Piece.Accessed, which stores whole seconds.
 	writable bool
 }
 
@@ -60,8 +68,8 @@ func (p *DiskPiece) open(write bool) (*os.File, error) {
 		return nil, os.ErrClosed
 	}
 	if p.file != nil {
-		if !write || p.writable {
-			return p.file, nil
+		if !write || p.file.writable {
+			return p.file.File, nil
 		}
 		p.closeLocked()
 	}
@@ -75,14 +83,40 @@ func (p *DiskPiece) open(write bool) (*os.File, error) {
 	}
 	select {
 	case retainedPieceFiles <- struct{}{}:
-		p.file, p.writable = f, write
+		held := &retainedPieceFile{File: f, writable: write}
+		p.file = held
+		held.timer = time.AfterFunc(pieceFileIdleTimeout, func() { p.closeIfIdle(held) })
 	default:
 	}
 	return f, nil
 }
 
+func (p *DiskPiece) touchLocked() {
+	now := time.Now()
+	p.piece.Accessed = now.Unix()
+	if p.file != nil {
+		p.file.nsec = int32(now.Nanosecond())
+	}
+}
+
+func (p *DiskPiece) closeIfIdle(held *retainedPieceFile) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	// Stop cannot cancel a callback already waiting for mu.
+	if p.file != held {
+		return
+	}
+	last := time.Unix(p.piece.Accessed, int64(held.nsec))
+	if idle := time.Since(last); idle < pieceFileIdleTimeout {
+		held.timer.Reset(pieceFileIdleTimeout - max(idle, 0))
+		return
+	}
+	p.closeLocked()
+}
+
 func (p *DiskPiece) closeLocked() {
 	if p.file != nil {
+		p.file.timer.Stop()
 		if err := p.file.Close(); err != nil {
 			log.TLogln("Error closing piece:", err)
 		}
@@ -107,7 +141,7 @@ func (p *DiskPiece) WriteAt(b []byte, off int64) (n int, err error) {
 		return 0, err
 	}
 	n, err = ff.WriteAt(b, off)
-	if ff != p.file {
+	if p.file == nil {
 		ff.Close()
 	} else if err != nil {
 		p.closeLocked()
@@ -117,7 +151,7 @@ func (p *DiskPiece) WriteAt(b []byte, off int64) (n int, err error) {
 	if p.piece.Size > p.piece.cache.pieceLength {
 		p.piece.Size = p.piece.cache.pieceLength
 	}
-	p.piece.Accessed = time.Now().Unix()
+	p.touchLocked()
 	return
 }
 
@@ -136,13 +170,13 @@ func (p *DiskPiece) ReadAt(b []byte, off int64) (n int, err error) {
 
 	n, err = ff.ReadAt(b, off)
 	end := int64(len(b))+off >= p.piece.Size
-	if ff != p.file {
+	if p.file == nil {
 		ff.Close()
-	} else if err != nil || (end && !p.writable) {
+	} else if err != nil || (end && !p.file.writable) {
 		p.closeLocked()
 	}
 
-	p.piece.Accessed = time.Now().Unix()
+	p.touchLocked()
 	if end {
 		go p.piece.cache.cleanPieces()
 	}
