@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"server/log"
-	"server/settings"
 )
 
 // Bound the handles kept between calls, including unfinished pieces left
@@ -25,14 +24,33 @@ type DiskPiece struct {
 }
 
 func NewDiskPiece(p *Piece) *DiskPiece {
-	name := filepath.Join(settings.BTsets.TorrentsSavePath, p.cache.hash.HexString(), strconv.Itoa(p.Id))
-	ff, err := os.Stat(name)
-	if err == nil {
-		p.Size = ff.Size()
-		p.Complete = ff.Size() == p.cache.pieceLength
-		p.Accessed = ff.ModTime().Unix()
-	}
+	name := filepath.Join(p.cache.diskDir, strconv.Itoa(p.Id))
 	return &DiskPiece{piece: p, name: name}
+}
+
+// Only visit existing files with the exact decimal names used by NewDiskPiece.
+func (c *Cache) forEachDiskPiece(visit func(*Piece, os.DirEntry)) {
+	if c.diskDir == "" {
+		return
+	}
+	entries, err := os.ReadDir(c.diskDir)
+	if err != nil {
+		log.TLogln("Error reading cache dir:", err)
+		return
+	}
+	pieces := c.getPieces()
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		id, err := strconv.Atoi(entry.Name())
+		if err != nil || strconv.Itoa(id) != entry.Name() {
+			continue
+		}
+		if p := pieces[id]; p != nil {
+			visit(p, entry)
+		}
+	}
 }
 
 // Called with mu held. Reads during download and hash verification can

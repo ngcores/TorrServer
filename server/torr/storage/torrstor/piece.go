@@ -3,7 +3,6 @@ package torrstor
 import (
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/storage"
-	"server/settings"
 )
 
 type Piece struct {
@@ -27,7 +26,7 @@ func NewPiece(id int, cache *Cache) *Piece {
 		cache: cache,
 	}
 
-	if !settings.BTsets.UseDisk {
+	if cache.diskDir == "" {
 		p.mPiece = NewMemPiece(p)
 	} else {
 		p.dPiece = NewDiskPiece(p)

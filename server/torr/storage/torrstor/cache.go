@@ -31,6 +31,7 @@ type Cache struct {
 
 	pieceLength int64
 	pieceCount  int
+	diskDir     string // Empty for an in-memory cache.
 
 	// pieces content is immutable after Init; muPieces guards the map
 	// reference itself (nilled in Close), so holders of a snapshot may
@@ -74,8 +75,8 @@ func (c *Cache) Init(info *metainfo.Info, hash metainfo.Hash) {
 	c.hash = hash
 
 	if settings.BTsets.UseDisk {
-		name := filepath.Join(settings.BTsets.TorrentsSavePath, hash.HexString())
-		err := os.MkdirAll(name, 0o777)
+		c.diskDir = filepath.Join(settings.BTsets.TorrentsSavePath, hash.HexString())
+		err := os.MkdirAll(c.diskDir, 0o777)
 		if err != nil {
 			log.TLogln("Error create dir:", err)
 		}
@@ -84,6 +85,13 @@ func (c *Cache) Init(info *metainfo.Info, hash metainfo.Hash) {
 	for i := 0; i < c.pieceCount; i++ {
 		c.pieces[i] = NewPiece(i, c)
 	}
+	c.forEachDiskPiece(func(p *Piece, entry os.DirEntry) {
+		if info, err := entry.Info(); err == nil {
+			p.Size = info.Size()
+			p.Complete = p.Size == c.pieceLength
+			p.Accessed = info.ModTime().Unix()
+		}
+	})
 
 	go c.priorityWatchdog()
 }
@@ -150,17 +158,16 @@ func (c *Cache) Close() error {
 	}
 	c.isClosed.Store(true)
 
-	remove := settings.BTsets.RemoveCacheOnDrop
 	for _, p := range c.getPieces() {
 		if p.dPiece != nil {
 			p.dPiece.closeFile()
-			if remove {
-				os.Remove(p.dPiece.name)
-			}
 		}
 	}
-	if remove {
-		os.Remove(filepath.Join(settings.BTsets.TorrentsSavePath, c.hash.HexString()))
+	if c.diskDir != "" && settings.BTsets.RemoveCacheOnDrop {
+		c.forEachDiskPiece(func(p *Piece, _ os.DirEntry) {
+			os.Remove(p.dPiece.name)
+		})
+		os.Remove(c.diskDir)
 	}
 	c.storage.removeCache(c.hash)
 
