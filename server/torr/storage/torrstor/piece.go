@@ -6,8 +6,6 @@ import (
 )
 
 type Piece struct {
-	storage.PieceImpl `json:"-"`
-
 	Id   int   `json:"-"`
 	Size int64 `json:"size"`
 

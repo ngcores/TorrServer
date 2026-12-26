@@ -11,7 +11,7 @@ import (
 	"server/log"
 )
 
-const pieceFileIdleTimeout = 10 * time.Second
+const pieceFileIdleTimeout = 15 * time.Second
 
 // Bound the handles kept between calls, including unfinished pieces left
 // behind after a seek. When full, fall back to one open per operation.
